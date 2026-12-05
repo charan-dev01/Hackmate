@@ -11,7 +11,129 @@ const DIGEST_CLAIM_TIMEOUT_MS = 15 * 60 * 1000;
 const MATCH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const MONTHLY_EMAIL_QUOTA = Number(process.env.MATCH_EMAIL_MONTHLY_QUOTA ?? 3000);
 const INVITE_EXPIRY_MS = Number(process.env.INVITE_EXPIRY_DAYS ?? 7) * 24 * 60 * 60 * 1000;
+const MATCH_WRITE_BATCH_SIZE = 250;
 let proactiveRunPromise: Promise<{ created: number; digestsSent: number }> | null = null;
+
+type MatchReplacement = {
+  existingId?: string;
+  teamId: string;
+  roleId: string;
+  score: number;
+  reasons: string[];
+};
+
+type ExistingMatchReplacement = MatchReplacement & { existingId: string };
+
+type StagedMatches = Map<string, MatchReplacement[]>;
+
+type InsertedMatch = { userId: string };
+
+type MatchPersistenceWriter = {
+  updateExisting: (matches: ExistingMatchReplacement[]) => Promise<void>;
+  insertNew: (matches: Array<MatchReplacement & { userId: string }>) => Promise<InsertedMatch[]>;
+  insertNotifications: (matches: InsertedMatch[]) => Promise<void>;
+};
+
+function chunkItems<T>(items: T[], size: number): T[][] {
+  if (!Number.isInteger(size) || size < 1) throw new RangeError("Batch size must be a positive integer");
+  const chunks: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+  return chunks;
+}
+
+export async function persistMatchBatches(
+  staged: StagedMatches,
+  writer: MatchPersistenceWriter,
+  batchSize = MATCH_WRITE_BATCH_SIZE,
+): Promise<number> {
+  let created = 0;
+  for (const [userId, replacements] of staged) {
+    const existing = replacements.filter(
+      (replacement): replacement is ExistingMatchReplacement => Boolean(replacement.existingId),
+    );
+    for (const batch of chunkItems(existing, batchSize)) {
+      await writer.updateExisting(batch);
+    }
+
+    const newMatches = replacements
+      .filter((replacement) => !replacement.existingId)
+      .map((replacement) => ({ ...replacement, userId }));
+    for (const batch of chunkItems(newMatches, batchSize)) {
+      const inserted = await writer.insertNew(batch);
+      if (inserted.length === 0) continue;
+      await writer.insertNotifications(inserted);
+      created += inserted.length;
+    }
+  }
+  return created;
+}
+
+export function matchingIdentityKey(userId: string, teamId: string, roleId: string): string {
+  return `${userId}:${teamId}:${roleId}`;
+}
+
+export function calculateMatchScore(
+  candidateScore: number | null | undefined,
+  candidateReasons: string[] | null | undefined,
+  semantic: number | null,
+): { score: number; reasons: string[] } {
+  return semantic === null
+    ? { score: candidateScore ?? 0, reasons: candidateReasons ?? [] }
+    : {
+        score: Math.round((candidateScore ?? 0) * 0.7 + ((semantic + 1) / 2) * 30),
+        reasons: [...(candidateReasons ?? []), "Semantic profile and role relevance"],
+      };
+}
+
+export function isConfirmedDigestMatchEligible(input: {
+  active: boolean;
+  teamStatus: "recruiting" | "full" | "disbanded";
+  roleExists: boolean;
+  roleExpiresAt: Date | null;
+  hackathonEndsAt: Date | null;
+  digestSentAt?: Date | null;
+  digestClaimedAt?: Date | null;
+  claimCutoff?: Date;
+  now: Date;
+}): boolean {
+  return input.active &&
+    input.teamStatus === "recruiting" &&
+    input.roleExists &&
+    (!input.roleExpiresAt || input.roleExpiresAt > input.now) &&
+    (!input.hackathonEndsAt || input.hackathonEndsAt > input.now) &&
+    (!input.digestSentAt) &&
+    (!!input.claimCutoff
+      ? (!input.digestClaimedAt || input.digestClaimedAt < input.claimCutoff)
+      : true);
+}
+
+export function isConfirmedDigestInviteEligible(input: {
+  status: "pending" | "accepted" | "declined" | "revoked" | "expired";
+  teamStatus: "recruiting" | "full" | "disbanded" | null;
+  expiresAt: Date | null;
+  hackathonEndsAt: Date | null;
+  digestSentAt: Date | null;
+  digestClaimedAt: Date | null;
+  claimCutoff: Date;
+  now: Date;
+}): boolean {
+  return input.status === "pending" &&
+    input.teamStatus === "recruiting" &&
+    (!input.expiresAt || input.expiresAt > input.now) &&
+    (!input.hackathonEndsAt || input.hackathonEndsAt > input.now) &&
+    !input.digestSentAt &&
+    (!input.digestClaimedAt || input.digestClaimedAt < input.claimCutoff);
+}
+
+export function onlyValidatedReservedInviteIds(
+  validatedIds: string[],
+  reservedIds: string[],
+): string[] {
+  const validated = new Set(validatedIds);
+  return reservedIds.filter((id) => validated.has(id));
+}
 
 export async function cleanupStaleInvitations() {
   const now = new Date();
@@ -142,6 +264,12 @@ async function processDigests() {
     if (user.lastDigestAt && now.getTime() - user.lastDigestAt.getTime() < DIGEST_INTERVAL_MS) continue;
     const pendingInvites = await db.select({
       id: schema.invites.id,
+      status: schema.invites.status,
+      expiresAt: schema.invites.expiresAt,
+      teamStatus: schema.teams.status,
+      hackathonEndsAt: schema.hackathons.endsAt,
+      digestSentAt: schema.invites.digestSentAt,
+      digestClaimedAt: schema.invites.digestClaimedAt,
     }).from(schema.invites)
       .innerJoin(schema.teams, eq(schema.invites.teamId, schema.teams.id))
       .leftJoin(schema.hackathons, eq(schema.teams.hackathonId, schema.hackathons.id))
@@ -154,9 +282,25 @@ async function processDigests() {
         sql`(${schema.invites.expiresAt} is null or ${schema.invites.expiresAt} > ${now})`,
         sql`(${schema.hackathons.endsAt} is null or ${schema.hackathons.endsAt} > ${now})`,
       ));
+    const confirmedPendingInvites = pendingInvites.filter((invite) => isConfirmedDigestInviteEligible({
+      status: invite.status,
+      teamStatus: invite.teamStatus,
+      expiresAt: invite.expiresAt,
+      hackathonEndsAt: invite.hackathonEndsAt,
+      digestSentAt: invite.digestSentAt,
+      digestClaimedAt: invite.digestClaimedAt,
+      claimCutoff,
+      now,
+    }));
     const pending = await db.select({
       id: schema.userMatches.id,
       roleName: schema.roleTaxonomy.name,
+      active: schema.userMatches.active,
+      teamStatus: schema.teams.status,
+      roleExpiresAt: schema.teamRolesNeeded.expiresAt,
+      hackathonEndsAt: schema.hackathons.endsAt,
+      digestSentAt: schema.userMatches.digestSentAt,
+      digestClaimedAt: schema.userMatches.digestClaimedAt,
     }).from(schema.userMatches)
       .innerJoin(schema.roleTaxonomy, eq(schema.userMatches.roleId, schema.roleTaxonomy.id))
       .innerJoin(schema.teams, eq(schema.userMatches.teamId, schema.teams.id))
@@ -174,26 +318,70 @@ async function processDigests() {
         isNull(schema.userMatches.digestSentAt),
         or(isNull(schema.userMatches.digestClaimedAt), lt(schema.userMatches.digestClaimedAt, claimCutoff)),
       ));
-    if (pending.length < DIGEST_THRESHOLD && pendingInvites.length === 0) continue;
+    const confirmedPending = pending.filter((match) => isConfirmedDigestMatchEligible({
+      active: match.active,
+      teamStatus: match.teamStatus,
+      roleExists: true,
+      roleExpiresAt: match.roleExpiresAt,
+      hackathonEndsAt: match.hackathonEndsAt,
+      digestSentAt: match.digestSentAt,
+      digestClaimedAt: match.digestClaimedAt,
+      claimCutoff,
+      now,
+    }));
+    if (confirmedPending.length < DIGEST_THRESHOLD && confirmedPendingInvites.length === 0) continue;
 
     const claimed = await db.update(schema.userMatches)
       .set({ digestClaimedAt: now })
       .where(and(
         eq(schema.userMatches.userId, user.id),
         eq(schema.userMatches.active, true),
+        inArray(schema.userMatches.id, confirmedPending.map((match) => match.id)),
         isNull(schema.userMatches.digestSentAt),
         or(isNull(schema.userMatches.digestClaimedAt), lt(schema.userMatches.digestClaimedAt, claimCutoff)),
-      )).returning({ id: schema.userMatches.id });
+        sql`exists (
+          select 1 from "team" t
+          where t.id = ${schema.userMatches.teamId}
+            and t.status = 'recruiting'
+        )`,
+        sql`exists (
+          select 1 from "team_role_needed" trn
+          where trn.team_id = ${schema.userMatches.teamId}
+            and trn.role_id = ${schema.userMatches.roleId}
+            and (trn.expires_at is null or trn.expires_at > ${now})
+        )`,
+        sql`not exists (
+          select 1 from "team" t
+          inner join "hackathon" h on h.id = t.hackathon_id
+          where t.id = ${schema.userMatches.teamId}
+            and h.ends_at is not null
+            and h.ends_at <= ${now}
+        )`,
+      ))
+      .returning({ id: schema.userMatches.id });
     const claimedInvites = await db.update(schema.invites)
       .set({ digestClaimedAt: now })
       .where(and(
         eq(schema.invites.userId, user.id),
         eq(schema.invites.status, "pending"),
-        inArray(schema.invites.id, pendingInvites.map((invite) => invite.id)),
+        inArray(schema.invites.id, confirmedPendingInvites.map((invite) => invite.id)),
         isNull(schema.invites.digestSentAt),
         or(isNull(schema.invites.digestClaimedAt), lt(schema.invites.digestClaimedAt, claimCutoff)),
+        sql`(${schema.invites.expiresAt} is null or ${schema.invites.expiresAt} > ${now})`,
+        sql`exists (
+          select 1
+          from "team" t
+          left join "hackathon" h on h.id = t.hackathon_id
+          where t.id = ${schema.invites.teamId}
+            and t.status = 'recruiting'
+            and (h.ends_at is null or h.ends_at > ${now})
+        )`,
       )).returning({ id: schema.invites.id });
-    if (claimed.length < DIGEST_THRESHOLD && claimedInvites.length === 0) {
+    const claimedInviteIds = onlyValidatedReservedInviteIds(
+      confirmedPendingInvites.map((invite) => invite.id),
+      claimedInvites.map((invite) => invite.id),
+    );
+    if (claimed.length < DIGEST_THRESHOLD && claimedInviteIds.length === 0) {
       await db.update(schema.userMatches).set({ digestClaimedAt: null }).where(inArray(schema.userMatches.id, claimed.map((match) => match.id)));
       continue;
     }
@@ -205,40 +393,177 @@ async function processDigests() {
     }).from(schema.users).where(eq(schema.users.id, user.id)).limit(1);
     if (!currentUser?.openToOpportunities || !currentUser.matchDigestEmails) {
       await db.update(schema.userMatches).set({ digestClaimedAt: null }).where(inArray(schema.userMatches.id, claimed.map((m) => m.id)));
-      await db.update(schema.invites).set({ digestClaimedAt: null }).where(inArray(schema.invites.id, claimedInvites.map((i) => i.id)));
+      await db.update(schema.invites).set({ digestClaimedAt: null }).where(and(
+        inArray(schema.invites.id, claimedInviteIds),
+        eq(schema.invites.digestClaimedAt, now),
+      ));
+      continue;
+    }
+
+    const finalEligibleInvites = claimedInviteIds.length === 0
+      ? []
+      : await db.select({ id: schema.invites.id }).from(schema.invites)
+        .innerJoin(schema.teams, eq(schema.invites.teamId, schema.teams.id))
+        .leftJoin(schema.hackathons, eq(schema.teams.hackathonId, schema.hackathons.id))
+        .where(and(
+          eq(schema.invites.userId, user.id),
+          inArray(schema.invites.id, claimedInviteIds),
+          eq(schema.invites.status, "pending"),
+          eq(schema.invites.digestClaimedAt, now),
+          isNull(schema.invites.digestSentAt),
+          eq(schema.teams.status, "recruiting"),
+          sql`(${schema.invites.expiresAt} is null or ${schema.invites.expiresAt} > ${now})`,
+          sql`(${schema.hackathons.endsAt} is null or ${schema.hackathons.endsAt} > ${now})`,
+        ));
+    const finalEligibleInviteIds = finalEligibleInvites.map((invite) => invite.id);
+    const noLongerEligibleInviteIds = claimedInviteIds.filter((id) => !finalEligibleInviteIds.includes(id));
+    if (noLongerEligibleInviteIds.length > 0) {
+      await db.update(schema.invites).set({ digestClaimedAt: null }).where(and(
+        inArray(schema.invites.id, noLongerEligibleInviteIds),
+        eq(schema.invites.digestClaimedAt, now),
+        isNull(schema.invites.digestSentAt),
+      ));
+    }
+
+    const finalEligibleMatches = await db.select({
+      id: schema.userMatches.id,
+      roleName: schema.roleTaxonomy.name,
+      active: schema.userMatches.active,
+      teamStatus: schema.teams.status,
+      roleExpiresAt: schema.teamRolesNeeded.expiresAt,
+      hackathonEndsAt: schema.hackathons.endsAt,
+      digestSentAt: schema.userMatches.digestSentAt,
+      digestClaimedAt: schema.userMatches.digestClaimedAt,
+    }).from(schema.userMatches)
+      .innerJoin(schema.roleTaxonomy, eq(schema.userMatches.roleId, schema.roleTaxonomy.id))
+      .innerJoin(schema.teams, eq(schema.userMatches.teamId, schema.teams.id))
+      .leftJoin(schema.hackathons, eq(schema.teams.hackathonId, schema.hackathons.id))
+      .innerJoin(schema.teamRolesNeeded, and(
+        eq(schema.teamRolesNeeded.teamId, schema.userMatches.teamId),
+        eq(schema.teamRolesNeeded.roleId, schema.userMatches.roleId),
+      ))
+      .where(and(
+        eq(schema.userMatches.userId, user.id),
+        eq(schema.userMatches.active, true),
+        inArray(schema.userMatches.id, claimed.map((match) => match.id)),
+        eq(schema.userMatches.digestClaimedAt, now),
+        isNull(schema.userMatches.digestSentAt),
+        eq(schema.teams.status, "recruiting"),
+        sql`(${schema.teamRolesNeeded.expiresAt} is null or ${schema.teamRolesNeeded.expiresAt} > ${now})`,
+        sql`(${schema.hackathons.endsAt} is null or ${schema.hackathons.endsAt} > ${now})`,
+      ));
+    const confirmedFinalMatches = finalEligibleMatches.filter((match) => isConfirmedDigestMatchEligible({
+      active: match.active,
+      teamStatus: match.teamStatus,
+      roleExists: true,
+      roleExpiresAt: match.roleExpiresAt,
+      hackathonEndsAt: match.hackathonEndsAt,
+      digestSentAt: match.digestSentAt,
+      digestClaimedAt: match.digestClaimedAt,
+      now,
+    }));
+    if (confirmedFinalMatches.length < DIGEST_THRESHOLD && finalEligibleInviteIds.length === 0) {
+      await db.update(schema.userMatches).set({ digestClaimedAt: null }).where(and(
+        inArray(schema.userMatches.id, claimed.map((match) => match.id)),
+        eq(schema.userMatches.digestClaimedAt, now),
+      ));
+      if (claimedInviteIds.length > 0) {
+        await db.update(schema.invites).set({ digestClaimedAt: null }).where(and(
+          inArray(schema.invites.id, claimedInviteIds),
+          eq(schema.invites.digestClaimedAt, now),
+          isNull(schema.invites.digestSentAt),
+        ));
+      }
       continue;
     }
 
     if (!(await claimQuota(month))) {
       console.warn("[matching:quota-exhausted]", { month, userId: user.id });
       await db.update(schema.userMatches).set({ digestClaimedAt: null }).where(inArray(schema.userMatches.id, claimed.map((m) => m.id)));
-      await db.update(schema.invites).set({ digestClaimedAt: null }).where(inArray(schema.invites.id, claimedInvites.map((i) => i.id)));
+      await db.update(schema.invites).set({ digestClaimedAt: null }).where(and(
+        inArray(schema.invites.id, claimedInviteIds),
+        eq(schema.invites.digestClaimedAt, now),
+      ));
       continue;
     }
 
-    const groups = [...new Map(pending.map((m) => [m.roleName, (pending.filter((p) => p.roleName === m.roleName).length)])).entries()]
-      .map(([role, count]) => ({ role, count }));
+    const groups = [...new Map(confirmedFinalMatches.map((match) => [
+      match.roleName,
+      confirmedFinalMatches.filter((candidate) => candidate.roleName === match.roleName).length,
+    ])).entries()].map(([role, count]) => ({ role, count }));
     const delivery = await sendEmailWithResult({
       to: currentUser.email,
-      ...emailTemplates.matchDigest(groups, claimedInvites.length),
+      ...emailTemplates.matchDigest(groups, finalEligibleInviteIds.length),
       idempotencyKey: `match-digest:${user.id}:${createHash("sha256")
-        .update([...claimed.map((match) => match.id), ...claimedInvites.map((invite) => invite.id)].sort().join(","))
+        .update([...confirmedFinalMatches.map((match) => match.id), ...finalEligibleInviteIds].sort().join(","))
         .digest("hex")}`,
     });
     if (delivery.delivered) {
-      await db.update(schema.userMatches).set({ digestSentAt: now, digestProviderId: delivery.providerMessageId }).where(inArray(schema.userMatches.id, claimed.map((m) => m.id)));
-      await db.update(schema.invites).set({ digestSentAt: now, digestProviderId: delivery.providerMessageId }).where(and(
-        inArray(schema.invites.id, claimedInvites.map((i) => i.id)),
-        eq(schema.invites.status, "pending"),
-        eq(schema.invites.digestClaimedAt, now),
-      ));
-      await db.update(schema.users).set({ lastMatchDigestAt: now }).where(eq(schema.users.id, user.id));
-      sent += 1;
+      const markedMatches = await db.update(schema.userMatches).set({
+        digestSentAt: now,
+        digestProviderId: delivery.providerMessageId,
+      }).where(and(
+        eq(schema.userMatches.userId, user.id),
+        eq(schema.userMatches.active, true),
+        inArray(schema.userMatches.id, confirmedFinalMatches.map((match) => match.id)),
+        eq(schema.userMatches.digestClaimedAt, now),
+        isNull(schema.userMatches.digestSentAt),
+        sql`exists (
+          select 1 from "team" t
+          where t.id = ${schema.userMatches.teamId}
+            and t.status = 'recruiting'
+        )`,
+        sql`exists (
+          select 1 from "team_role_needed" trn
+          where trn.team_id = ${schema.userMatches.teamId}
+            and trn.role_id = ${schema.userMatches.roleId}
+            and (trn.expires_at is null or trn.expires_at > ${now})
+        )`,
+        sql`not exists (
+          select 1 from "team" t
+          inner join "hackathon" h on h.id = t.hackathon_id
+          where t.id = ${schema.userMatches.teamId}
+            and h.ends_at is not null
+            and h.ends_at <= ${now}
+        )`,
+      )).returning({ id: schema.userMatches.id });
+      const markedInvites = await db.update(schema.invites)
+        .set({ digestSentAt: now, digestProviderId: delivery.providerMessageId })
+        .where(and(
+          inArray(schema.invites.id, finalEligibleInviteIds),
+          eq(schema.invites.status, "pending"),
+          eq(schema.invites.digestClaimedAt, now),
+          isNull(schema.invites.digestSentAt),
+          sql`(${schema.invites.expiresAt} is null or ${schema.invites.expiresAt} > ${now})`,
+          sql`exists (
+            select 1
+            from "team" t
+            left join "hackathon" h on h.id = t.hackathon_id
+            where t.id = ${schema.invites.teamId}
+              and t.status = 'recruiting'
+              and (h.ends_at is null or h.ends_at > ${now})
+          )`,
+        ))
+        .returning({ id: schema.invites.id });
+      if (markedMatches.length > 0 || markedInvites.length > 0) {
+        await db.update(schema.users).set({ lastMatchDigestAt: now }).where(eq(schema.users.id, user.id));
+        sent += 1;
+      }
+      const unmarkedClaimedInviteIds = claimedInviteIds.filter((id) =>
+        !markedInvites.some((invite) => invite.id === id),
+      );
+      if (unmarkedClaimedInviteIds.length > 0) {
+        await db.update(schema.invites).set({ digestClaimedAt: null }).where(and(
+          inArray(schema.invites.id, unmarkedClaimedInviteIds),
+          eq(schema.invites.digestClaimedAt, now),
+          isNull(schema.invites.digestSentAt),
+        ));
+      }
     } else {
       await releaseQuota(month);
       await db.update(schema.userMatches).set({ digestClaimedAt: null }).where(inArray(schema.userMatches.id, claimed.map((m) => m.id)));
       await db.update(schema.invites).set({ digestClaimedAt: null }).where(and(
-        inArray(schema.invites.id, claimedInvites.map((i) => i.id)),
+        inArray(schema.invites.id, claimedInviteIds),
         eq(schema.invites.status, "pending"),
         eq(schema.invites.digestClaimedAt, now),
       ));
@@ -262,22 +587,10 @@ async function executeProactiveMatching(): Promise<{ created: number; digestsSen
   const users = await db.select({ id: schema.users.id }).from(schema.users)
     .where(eq(schema.users.openToOpportunities, true));
   let created = 0;
-  const staged = new Map<string, Array<{
-    existingId?: string;
-    teamId: string;
-    roleId: string;
-    score: number;
-    reasons: string[];
-  }>>();
+  const staged: StagedMatches = new Map();
 
   for (const user of users) {
-    const replacements: Array<{
-      existingId?: string;
-      teamId: string;
-      roleId: string;
-      score: number;
-      reasons: string[];
-    }> = [];
+    const replacements: MatchReplacement[] = [];
     staged.set(user.id, replacements);
     const candidates = await getTeamMatchesForUser(user.id, 500);
     const teamIds = candidates.map((candidate) => candidate.id);
@@ -311,6 +624,20 @@ async function executeProactiveMatching(): Promise<{ created: number; digestsSen
       ));
     const roleByTeam = new Map<string, typeof roles>();
     for (const role of roles) roleByTeam.set(role.teamId, [...(roleByTeam.get(role.teamId) ?? []), role]);
+    const existingRows = await db.select({
+      id: schema.userMatches.id,
+      teamId: schema.userMatches.teamId,
+      roleId: schema.userMatches.roleId,
+    }).from(schema.userMatches).where(and(
+      eq(schema.userMatches.userId, user.id),
+      inArray(schema.userMatches.teamId, teamIds),
+    ));
+    const existingByIdentity = new Map(
+      existingRows.map((match) => [
+        matchingIdentityKey(user.id, match.teamId, match.roleId),
+        match.id,
+      ]),
+    );
 
     for (const candidate of candidates) {
       if (memberTeams.has(candidate.id)) continue;
@@ -326,17 +653,15 @@ async function executeProactiveMatching(): Promise<{ created: number; digestsSen
         const semantic = hasUsableStoredEmbedding(userEmbedding) && hasUsableStoredEmbedding(roleEmbedding)
           ? cosineSimilarity(userEmbedding.vector, roleEmbedding.vector) ?? 0
           : null;
-        const matchScore = semantic === null
-          ? candidate.matchScore ?? 0
-          : Math.round((candidate.matchScore ?? 0) * 0.7 + ((semantic + 1) / 2) * 30);
-        const matchReasons = semantic === null
-          ? candidate.matchReasons ?? []
-          : [...(candidate.matchReasons ?? []), "Semantic profile and role relevance"];
-        const existing = await db.select({ id: schema.userMatches.id }).from(schema.userMatches)
-          .where(and(eq(schema.userMatches.userId, user.id), eq(schema.userMatches.teamId, candidate.id), eq(schema.userMatches.roleId, role.roleId))).limit(1);
-        if (existing.length > 0) {
+        const { score: matchScore, reasons: matchReasons } = calculateMatchScore(
+          candidate.matchScore,
+          candidate.matchReasons,
+          semantic,
+        );
+        const existingId = existingByIdentity.get(matchingIdentityKey(user.id, candidate.id, role.roleId));
+        if (existingId) {
           replacements.push({
-            existingId: existing[0].id,
+            existingId,
             teamId: candidate.id,
             roleId: role.roleId,
             score: matchScore,
@@ -354,42 +679,50 @@ async function executeProactiveMatching(): Promise<{ created: number; digestsSen
     }
   }
 
-  await db.transaction(async (tx) => {
+  created = await db.transaction(async (tx) => {
     await tx.update(schema.userMatches).set({ active: false }).where(or(
       eq(schema.userMatches.active, true),
       lt(schema.userMatches.createdAt, new Date(now.getTime() - MATCH_RETENTION_MS)),
     ));
 
-    for (const [userId, replacements] of staged) {
-      for (const replacement of replacements) {
-        if (replacement.existingId) {
-          await tx.update(schema.userMatches).set({
-            active: true,
-            score: replacement.score,
-            reasons: replacement.reasons,
-            evaluatedAt: now,
-          }).where(eq(schema.userMatches.id, replacement.existingId));
-        } else {
-          const inserted = await tx.insert(schema.userMatches).values({
+    return persistMatchBatches(staged, {
+      updateExisting: async (batch) => {
+        const updates = sql.join(batch.map((match) => sql`(
+          ${match.existingId}::uuid,
+          ${match.score},
+          ${JSON.stringify(match.reasons)}::jsonb
+        )`), sql`, `);
+        await tx.execute(sql`
+          update "user_match" as target
+          set active = true,
+              score = updates.score,
+              reasons = updates.reasons,
+              evaluated_at = ${now}
+          from (values ${updates}) as updates(id, score, reasons)
+          where target.id = updates.id
+        `);
+      },
+      insertNew: async (batch) => tx.insert(schema.userMatches).values(
+        batch.map(({ userId, teamId, roleId, score, reasons }) => ({
+          userId,
+          teamId,
+          roleId,
+          score,
+          reasons,
+        })),
+      ).onConflictDoNothing().returning({ userId: schema.userMatches.userId }),
+      insertNotifications: async (inserted) => {
+        await tx.insert(schema.notifications).values(
+          inserted.map(({ userId }) => ({
             userId,
-            teamId: replacement.teamId,
-            roleId: replacement.roleId,
-            score: replacement.score,
-            reasons: replacement.reasons,
-            evaluatedAt: now,
-          }).onConflictDoNothing().returning({ id: schema.userMatches.id });
-          if (inserted.length === 0) continue;
-          await tx.insert(schema.notifications).values({
-            userId,
-            type: "system",
+            type: "system" as const,
             title: "New team match found",
             body: "A recruiting team matches your profile. Explore your active matches to learn more.",
             link: "/matches",
-          });
-          created += 1;
-        }
-      }
-    }
+          })),
+        );
+      },
+    });
   });
 
   const sent = await processDigests();
