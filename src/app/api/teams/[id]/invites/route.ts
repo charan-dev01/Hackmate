@@ -1,10 +1,13 @@
 import { NextRequest } from "next/server";
-import { and, eq, isNull, ne } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { schema } from "@/lib/db";
 import { getTeamDetail } from "@/lib/queries/teams";
 import { inviteSchema } from "@/lib/validations";
 import { ok, fail, requireUser } from "@/lib/api";
+import { saveInviteNotification } from "@/lib/invites/notifications";
+import { teamRepresentationText } from "@/lib/matching/taxonomy";
+import { invalidateEntityEmbeddingIfChanged } from "@/lib/matching/semantic-entities";
 
 /** GET /api/teams/:id/invites - outgoing invite history for team admins. */
 export async function GET(
@@ -102,61 +105,69 @@ export async function POST(
   }
 
   const expiresAt = new Date(Date.now() + Number(process.env.INVITE_EXPIRY_DAYS ?? 7) * 24 * 60 * 60 * 1000);
-  let created = false;
-  let inviteId: string;
   try {
-    inviteId = await db.transaction(async (tx) => {
-    const [lockedTeam] = await tx.select({ status: schema.teams.status, targetSize: schema.teams.targetSize })
-      .from(schema.teams).where(eq(schema.teams.id, id)).for("update");
-    if (!lockedTeam || lockedTeam.status !== "recruiting") throw new Error("Team isn't recruiting");
-    const members = await tx.select({ userId: schema.teamMembers.userId })
-      .from(schema.teamMembers).where(eq(schema.teamMembers.teamId, id));
-    if (members.length >= lockedTeam.targetSize) throw new Error("Team is full");
-    const [existing] = await tx.select({ id: schema.invites.id, status: schema.invites.status })
-      .from(schema.invites)
-      .where(and(eq(schema.invites.teamId, id), eq(schema.invites.userId, target.id))).limit(1);
-    if (existing?.status === "pending") throw new Error("Invite already pending");
-    if (existing) {
-      await tx.update(schema.invites).set({
-        status: "pending", inviterId: user.id, message: parsed.data.message || null, roleId,
-        expiresAt, digestClaimedAt: null, digestSentAt: null,
-      }).where(eq(schema.invites.id, existing.id));
-      return existing.id;
-    }
-    const [createdInvite] = await tx.insert(schema.invites).values({
-      teamId: id, userId: target.id, inviterId: user.id, roleId,
-      message: parsed.data.message || null, expiresAt,
-    }).returning({ id: schema.invites.id });
-    created = true;
-    return createdInvite.id;
+    await db.transaction(async (tx) => {
+      const [lockedTeam] = await tx.select({ status: schema.teams.status, targetSize: schema.teams.targetSize })
+        .from(schema.teams).where(eq(schema.teams.id, id)).for("update");
+      if (!lockedTeam || lockedTeam.status !== "recruiting") throw new Error("Team isn't recruiting");
+      const members = await tx.select({ userId: schema.teamMembers.userId })
+        .from(schema.teamMembers).where(eq(schema.teamMembers.teamId, id));
+      if (members.length >= lockedTeam.targetSize) throw new Error("Team is full");
+      const [existing] = await tx.select({ id: schema.invites.id, status: schema.invites.status })
+        .from(schema.invites)
+        .where(and(eq(schema.invites.teamId, id), eq(schema.invites.userId, target.id))).limit(1);
+      if (existing?.status === "pending") throw new Error("Invite already pending");
+      let inviteId: string;
+      if (existing) {
+        await tx.update(schema.invites).set({
+          status: "pending", inviterId: user.id, message: parsed.data.message || null, roleId,
+          expiresAt, digestClaimedAt: null, digestSentAt: null,
+        }).where(eq(schema.invites.id, existing.id));
+        inviteId = existing.id;
+      } else {
+        const [createdInvite] = await tx.insert(schema.invites).values({
+          teamId: id, userId: target.id, inviterId: user.id, roleId,
+          message: parsed.data.message || null, expiresAt,
+        }).returning({ id: schema.invites.id });
+        inviteId = createdInvite.id;
+      }
+
+      const body = parsed.data.message?.slice(0, 140) ??
+        (detail.hackathonName
+          ? `Team for ${detail.hackathonName}`
+          : "Idea-first team, event still being picked");
+      await saveInviteNotification({
+        findForInvite: async (currentInviteId) => tx.select({ id: schema.notifications.id })
+          .from(schema.notifications)
+          .where(eq(schema.notifications.inviteId, currentInviteId))
+          .orderBy(desc(schema.notifications.createdAt), desc(schema.notifications.id)),
+        insert: async (notification) => {
+          await tx.insert(schema.notifications).values(notification);
+        },
+        update: async (notificationId, notification) => {
+          await tx.update(schema.notifications).set(notification)
+            .where(eq(schema.notifications.id, notificationId));
+        },
+        delete: async (notificationIds) => {
+          await tx.delete(schema.notifications).where(inArray(schema.notifications.id, notificationIds));
+        },
+      }, {
+        userId: target.id,
+        inviteId,
+        type: "invite",
+        title: `${user.name ?? "Someone"} invited you to join "${detail.name}"`,
+        body,
+        link: "/notifications",
+        read: false,
+        createdAt: new Date(),
+      });
+
+      return inviteId;
     });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Could not send invite";
     return fail(message, 409);
   }
-  if (created) {
-    await db.insert(schema.notifications).values({
-      userId: target.id,
-      inviteId,
-      type: "invite",
-      title: `${user.name ?? "Someone"} invited you to join "${detail.name}"`,
-      body:
-        parsed.data.message?.slice(0, 140) ??
-        (detail.hackathonName
-          ? `Team for ${detail.hackathonName}`
-          : "Idea-first team, event still being picked"),
-      link: "/notifications",
-    });
-    return ok({ status: "sent" }, { status: 201 });
-  }
-  await db.insert(schema.notifications).values({
-    userId: target.id,
-    inviteId,
-    type: "invite",
-    title: `${user.name ?? "Someone"} invited you to join "${detail.name}"`,
-    body: parsed.data.message?.slice(0, 140) ?? `Team for ${detail.hackathonName ?? "an upcoming event"}`,
-    link: "/notifications",
-  });
   return ok({ status: "sent" }, { status: 201 });
 }
 
@@ -328,6 +339,16 @@ export async function PATCH(
     .update(schema.users)
     .set({ recruitmentStatus: "team_full", updatedAt: new Date() })
     .where(eq(schema.users.id, user.id));
+
+  const updatedDetail = await getTeamDetail(id, user.id);
+  if (updatedDetail) {
+    await invalidateEntityEmbeddingIfChanged(
+      "team",
+      id,
+      teamRepresentationText(detail),
+      teamRepresentationText(updatedDetail),
+    );
+  }
 
   await db.insert(schema.notifications).values({
     userId: acceptedInviterId,

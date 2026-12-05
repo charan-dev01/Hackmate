@@ -263,6 +263,34 @@ export function prepareSemanticText(input: {
   ].filter(Boolean).join(" | ").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
+export function hackathonRepresentationText(input: {
+  name: string;
+  tagline?: string | null;
+  description?: string | null;
+  themes: string[];
+}): string {
+  return prepareSemanticText({
+    kind: "hackathon",
+    text: [input.name, input.tagline ?? "", input.description ?? ""].join(" "),
+    skills: input.themes,
+  });
+}
+
+export function teamRepresentationText(input: {
+  name: string;
+  ideaTitle?: string | null;
+  ideaDomain?: string | null;
+  missingSkills: string[];
+  openRoles: string[];
+}): string {
+  return prepareSemanticText({
+    kind: "team",
+    text: [input.name, input.ideaTitle ?? "", input.ideaDomain ?? ""].join(" "),
+    skills: input.missingSkills,
+    roles: input.openRoles,
+  });
+}
+
 export function isPreparedSemanticText(value: string): boolean {
   return value.startsWith(`format:${SEMANTIC_TEXT_PREPARATION_VERSION} | `);
 }

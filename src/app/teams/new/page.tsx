@@ -28,7 +28,7 @@ import { cn } from "@/lib/utils";
 import type { TeamDetailDTO } from "@/lib/queries/types";
 import { BuilderPanel } from "@/components/team/builder-panel";
 import { saveEntityEmbedding } from "@/lib/matching/needle-browser";
-import { prepareSemanticText } from "@/lib/matching/taxonomy";
+import { teamRepresentationText } from "@/lib/matching/taxonomy";
 
 export default function NewTeamPage() {
   return (
@@ -90,14 +90,10 @@ function NewTeamForm() {
       void saveEntityEmbedding(
         "team",
         team.id,
-        prepareSemanticText({
-          kind: "team",
-          text: [team.name, team.ideaTitle ?? "", team.ideaDomain ?? ""].join(" "),
-          skills: team.missingSkills,
-          roles: team.openRoles,
-        }),
+        teamRepresentationText(team),
       ).catch((error: unknown) => {
         console.warn("[team] Semantic embedding was not saved:", error);
+        toast.error("Team created, but its semantic search representation could not be saved.");
       });
       if (sendBuilderInvites && !ideaFirst && selectedBuilderCandidates.length > 0) {
         const results = await Promise.allSettled(

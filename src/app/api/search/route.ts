@@ -7,7 +7,7 @@ import { listTeams } from "@/lib/queries/teams";
 import { people } from "@/lib/queries/people";
 import { parseSearchQuery, toStructuredFilters } from "@/lib/matching/search-parser";
 import { ROLE_TAXONOMY } from "@/lib/constants";
-import { prepareSemanticText } from "@/lib/matching/taxonomy";
+import { hackathonRepresentationText, teamRepresentationText } from "@/lib/matching/taxonomy";
 import { ok, fail, withPublic, requireUser } from "@/lib/api";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
 import {
@@ -216,11 +216,7 @@ export async function GET(req: NextRequest) {
           [hackathon.name, hackathon.tagline ?? "", hackathon.description ?? "", ...hackathon.themes].join(" "),
           searchTerms,
         );
-        const sourceText = prepareSemanticText({
-          kind: "hackathon",
-          text: [hackathon.name, hackathon.tagline ?? "", hackathon.description ?? ""].join(" "),
-          skills: hackathon.themes,
-        });
+        const sourceText = hackathonRepresentationText(hackathon);
         const stored = entityEmbeddings.get(`hackathon:${hackathon.id}`);
         const semantic = stored && isCurrentEmbedding(stored, sourceText)
           ? safeSemanticScore(queryEmbedding, stored.vector)
@@ -261,12 +257,7 @@ export async function GET(req: NextRequest) {
           [team.name, team.ideaTitle ?? "", team.ideaDomain ?? "", ...team.openRoles, ...team.missingSkills].join(" "),
           searchTerms,
         );
-        const sourceText = prepareSemanticText({
-          kind: "team",
-          text: [team.name, team.ideaTitle ?? "", team.ideaDomain ?? ""].join(" "),
-          skills: team.missingSkills,
-          roles: team.openRoles,
-        });
+        const sourceText = teamRepresentationText(team);
         const stored = entityEmbeddings.get(`team:${team.id}`);
         const semantic = stored && isCurrentEmbedding(stored, sourceText)
           ? safeSemanticScore(queryEmbedding, stored.vector)

@@ -1,5 +1,7 @@
 "use client";
 
+import { calculateCosineSimilarity } from "./cosine";
+
 export const NEEDLE_MODEL_VERSION = "needle3";
 let sessionPromise: Promise<{ embed(input?: string): Promise<Float32Array> }> | null = null;
 const vectorCache = new Map<string, Promise<number[]>>();
@@ -34,18 +36,14 @@ export function cosineSimilarity(left: number[], right: number[]): number {
   if (left.length === 0 || left.length !== right.length) {
     throw new Error("Embeddings must have the same non-zero dimension.");
   }
-  let dot = 0;
-  let leftNorm = 0;
-  let rightNorm = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    dot += left[index] * right[index];
-    leftNorm += left[index] ** 2;
-    rightNorm += right[index] ** 2;
-  }
-  if (leftNorm === 0 || rightNorm === 0) {
+  const similarity = calculateCosineSimilarity(left, right);
+  if (similarity === null) {
+    if (!left.every(Number.isFinite) || !right.every(Number.isFinite)) {
+      throw new Error("Embeddings must contain only finite values.");
+    }
     throw new Error("Cannot compare a zero-norm embedding.");
   }
-  return dot / (Math.sqrt(leftNorm) * Math.sqrt(rightNorm));
+  return similarity;
 }
 
 export async function embedNeedlePair(

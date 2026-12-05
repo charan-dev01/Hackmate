@@ -3,6 +3,9 @@ import { db } from "@/lib/db";
 import { schema } from "@/lib/db";
 import { findablePeopleFilter } from "./context";
 import type { PersonCardDTO, ProfileDTO } from "./types";
+import { encodePeopleCursor, type PeopleCursor } from "./people-pagination";
+export { decodePeopleCursor } from "./people-pagination";
+export type { PeopleCursor } from "./people-pagination";
 import type { SkillCategory } from "@/lib/db/schema";
 
 export interface PeopleFilters {
@@ -19,13 +22,21 @@ export interface PeopleFilters {
   excludedSkillIds?: string[];
   roleSlugs?: string[];
   limit?: number;
+  cursor?: PeopleCursor;
 }
 
 /** List discoverable people matching the supplied filters with skills, roles, and verification badges. */
 export async function people(filters: PeopleFilters = {}): Promise<PersonCardDTO[]> {
+  return (await peoplePage(filters)).people;
+}
+
+export async function peoplePage(
+  filters: PeopleFilters = {},
+): Promise<{ people: PersonCardDTO[]; nextCursor: string | null }> {
+  const now = new Date();
   const where: (SQLWrapper | undefined)[] = [];
   if (filters.emergencyOnly) {
-    where.push(gt(schema.users.emergencyAvailableUntil, new Date()));
+    where.push(gt(schema.users.emergencyAvailableUntil, now));
   } else {
     where.push(findablePeopleFilter());
   }
@@ -44,6 +55,45 @@ export async function people(filters: PeopleFilters = {}): Promise<PersonCardDTO
         and ${schema.roleTaxonomy.slug} in (${sql.join(filters.roleSlugs.map((slug) => sql`${slug}`), sql`, `)})
     )`);
   }
+  if (filters.skillIds && filters.skillIds.length > 0) {
+    where.push(sql`exists (
+      select 1 from ${schema.userSkills}
+      where ${schema.userSkills.userId} = ${schema.users.id}
+        and ${schema.userSkills.skillId} in (${sql.join(filters.skillIds.map((id) => sql`${id}`), sql`, `)})
+    )`);
+  }
+  if (filters.categories && filters.categories.length > 0) {
+    where.push(sql`exists (
+      select 1 from ${schema.userSkills}
+      inner join ${schema.skills} on ${schema.userSkills.skillId} = ${schema.skills.id}
+      where ${schema.userSkills.userId} = ${schema.users.id}
+        and ${schema.skills.category} in (${sql.join(filters.categories.map((category) => sql`${category}`), sql`, `)})
+    )`);
+  }
+  if (filters.excludedSkillIds && filters.excludedSkillIds.length > 0) {
+    where.push(sql`not exists (
+      select 1 from ${schema.userSkills}
+      where ${schema.userSkills.userId} = ${schema.users.id}
+        and ${schema.userSkills.skillId} in (${sql.join(filters.excludedSkillIds.map((id) => sql`${id}`), sql`, `)})
+    )`);
+  }
+  if (filters.hackathonId) {
+    where.push(sql`exists (
+      select 1 from ${schema.hackathonProfiles}
+      where ${schema.hackathonProfiles.userId} = ${schema.users.id}
+        and ${schema.hackathonProfiles.hackathonId} = ${filters.hackathonId}
+        and ${schema.hackathonProfiles.isActive} = true
+    )`);
+  }
+  if (filters.excludeTeamHackathonId) {
+    where.push(sql`not exists (
+      select 1 from ${schema.teamMembers}
+      inner join ${schema.teams} on ${schema.teamMembers.teamId} = ${schema.teams.id}
+      where ${schema.teamMembers.userId} = ${schema.users.id}
+        and ${schema.teams.hackathonId} = ${filters.excludeTeamHackathonId}
+        and ${schema.teams.status} != 'disbanded'
+    )`);
+  }
   if (filters.q) {
     /* lower() LIKE lower() instead of ILIKE: identical behavior and
        guaranteed to run on CockroachDB as well as Postgres. */
@@ -57,23 +107,57 @@ export async function people(filters: PeopleFilters = {}): Promise<PersonCardDTO
     );
   }
 
-  const hasPostFilters = Boolean(
-    filters.skillIds?.length || filters.categories?.length || filters.excludedSkillIds?.length ||
-    filters.hackathonId || filters.excludeTeamHackathonId,
-  );
-  let userRows = await db
+  if (filters.cursor) {
+    const sameCreatedAtCondition = sql`(
+      ${schema.users.createdAt} < ${filters.cursor.createdAt}::timestamptz
+      or (${schema.users.createdAt} = ${filters.cursor.createdAt}::timestamptz and ${schema.users.id} < ${filters.cursor.id})
+    )`;
+    where.push(filters.cursor.emergencyUntil === null
+      ? sql`(
+          ${schema.users.emergencyAvailableUntil} is not null
+          or (${schema.users.emergencyAvailableUntil} is null and ${sameCreatedAtCondition})
+        )`
+      : sql`(
+          ${schema.users.emergencyAvailableUntil} < ${filters.cursor.emergencyUntil}::timestamptz
+          or (
+            ${schema.users.emergencyAvailableUntil} = ${filters.cursor.emergencyUntil}::timestamptz
+            and ${sameCreatedAtCondition}
+          )
+        )`);
+  }
+  const rawLimit = filters.limit ?? 60;
+  const requestedLimit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(1000, Math.trunc(rawLimit)))
+    : 60;
+  const selectedRows = await db
     .select({
-      u: schema.users,
+      u: {
+        id: schema.users.id,
+        name: schema.users.name,
+        idVerified: schema.users.idVerified,
+        image: schema.users.image,
+        bio: schema.users.bio,
+        experienceLevel: schema.users.experienceLevel,
+        commitment: schema.users.commitment,
+        recruitmentStatus: schema.users.recruitmentStatus,
+        githubUsername: schema.users.githubUsername,
+        emergencyAvailableUntil: schema.users.emergencyAvailableUntil,
+        emergencyUntilCursor: sql<string | null>`${schema.users.emergencyAvailableUntil}::string`,
+        createdAtCursor: sql<string>`${schema.users.createdAt}::string`,
+      },
       collegeName: sql<string | null>`coalesce(${schema.users.collegeName}, ${schema.colleges.name})`,
     })
     .from(schema.users)
     .leftJoin(schema.colleges, eq(schema.users.collegeId, schema.colleges.id))
     .where(where.length > 0 ? and(...where) : undefined)
-    .orderBy(desc(schema.users.emergencyAvailableUntil), desc(schema.users.createdAt))
-    // Skill, category, role, and exclusion filters are applied after the
-    // related rows are loaded below. Do not truncate the candidate set before
-    // those filters run, otherwise a full first page can hide valid matches.
-    .limit(hasPostFilters ? 10000 : (filters.limit ?? 60));
+    .orderBy(
+      sql`${schema.users.emergencyAvailableUntil} desc nulls first`,
+      desc(schema.users.createdAt),
+      desc(schema.users.id),
+    )
+    .limit(requestedLimit + 1);
+  const hasMore = selectedRows.length > requestedLimit;
+  const userRows = selectedRows.slice(0, requestedLimit);
 
   let userIds = userRows.map((r) => r.u.id);
 
@@ -112,29 +196,9 @@ export async function people(filters: PeopleFilters = {}): Promise<PersonCardDTO
         ideaBlurb: p.ideaBlurb ?? null,
       });
     }
-    userRows = userRows.filter((r) => hackathonProfileByUser.has(r.u.id));
-    userIds = userRows.map((r) => r.u.id);
   }
 
-  /* Exclude people already on a team in this hackathon */
-  if (filters.excludeTeamHackathonId && userIds.length > 0) {
-    const busyRows = await db
-      .select({ userId: schema.teamMembers.userId })
-      .from(schema.teamMembers)
-      .innerJoin(schema.teams, eq(schema.teamMembers.teamId, schema.teams.id))
-      .where(
-        and(
-          eq(schema.teams.hackathonId, filters.excludeTeamHackathonId),
-          ne(schema.teams.status, "disbanded"),
-          inArray(schema.teamMembers.userId, userIds),
-        ),
-      );
-    const busyIds = new Set(busyRows.map((b) => b.userId));
-    userRows = userRows.filter((r) => !busyIds.has(r.u.id));
-    userIds = userRows.map((r) => r.u.id);
-  }
-
-  if (userIds.length === 0) return [];
+  if (userIds.length === 0) return { people: [], nextCursor: null };
 
   /* Skills + roles for all candidates in 2 queries */
   const [skillRows, roleRows, availRows] = await Promise.all([
@@ -162,7 +226,10 @@ export async function people(filters: PeopleFilters = {}): Promise<PersonCardDTO
       .innerJoin(schema.roleTaxonomy, eq(schema.userRoles.roleId, schema.roleTaxonomy.id))
       .where(inArray(schema.userRoles.userId, userIds)),
     db
-      .select()
+      .select({
+        userId: schema.availability.userId,
+        hoursPerWeek: schema.availability.hoursPerWeek,
+      })
       .from(schema.availability)
       .where(inArray(schema.availability.userId, userIds)),
   ]);
@@ -177,7 +244,7 @@ export async function people(filters: PeopleFilters = {}): Promise<PersonCardDTO
   }
   const availByUser = new Map(availRows.map((a) => [a.userId, a]));
 
-  let list: PersonCardDTO[] = userRows.map(({ u, collegeName }) => ({
+  const list: PersonCardDTO[] = userRows.map(({ u, collegeName }) => ({
     id: u.id,
     name: u.name ?? "Anonymous",
     idVerified: u.idVerified,
@@ -187,9 +254,7 @@ export async function people(filters: PeopleFilters = {}): Promise<PersonCardDTO
     experienceLevel: u.experienceLevel ?? null,
     commitment: u.commitment ?? null,
     recruitmentStatus: u.recruitmentStatus ?? null,
-    openToOpportunities: u.openToOpportunities,
-    matchDigestEmails: u.matchDigestEmails,
-    emergencyAvailable: !!u.emergencyAvailableUntil && u.emergencyAvailableUntil > new Date(),
+    emergencyAvailable: !!u.emergencyAvailableUntil && u.emergencyAvailableUntil > now,
     githubUsername: u.githubUsername,
     skills: (skillsByUser.get(u.id) ?? [])
       .sort((a, b) => b.level - a.level)
@@ -203,29 +268,17 @@ export async function people(filters: PeopleFilters = {}): Promise<PersonCardDTO
     hackathonProfile: hackathonProfileByUser.get(u.id),
   }));
 
-  /* Skill/category filters (post-filter after batch fetch - keeps it simple + correct) */
-  if (filters.skillIds && filters.skillIds.length > 0) {
-    const wanted = new Set(filters.skillIds);
-    list = list.filter((p) =>
-      (skillsByUser.get(p.id) ?? []).some((s) => wanted.has(s.skillId)),
-    );
-  }
-  if (filters.categories && filters.categories.length > 0) {
-    const cats = new Set(filters.categories);
-    list = list.filter((p) =>
-      (skillsByUser.get(p.id) ?? []).some((s) => cats.has(s.category)),
-    );
-  }
-  if (filters.excludedSkillIds && filters.excludedSkillIds.length > 0) {
-    const excluded = new Set(filters.excludedSkillIds);
-    list = list.filter((p) => !(skillsByUser.get(p.id) ?? []).some((skill) => excluded.has(skill.skillId)));
-  }
-  if (filters.roleSlugs && filters.roleSlugs.length > 0) {
-    const wantedRoles = new Set(filters.roleSlugs);
-    list = list.filter((p) => p.roles.some((role) => wantedRoles.has(role.slug)));
-  }
-
-  return list.slice(0, filters.limit ?? 60);
+  const last = userRows[userRows.length - 1];
+  return {
+    people: list,
+    nextCursor: hasMore && last
+      ? encodePeopleCursor({
+          emergencyUntil: last.u.emergencyUntilCursor,
+          createdAt: last.u.createdAtCursor,
+          id: last.u.id,
+        })
+      : null,
+  };
 }
 
 /* ------------------------------------------------------------------ */

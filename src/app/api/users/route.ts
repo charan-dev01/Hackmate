@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
-import { people } from "@/lib/queries/people";
-import { ok, withPublic } from "@/lib/api";
+import { decodePeopleCursor, peoplePage } from "@/lib/queries/people";
+import { fail, ok, withPublic } from "@/lib/api";
 import { rateLimit, tooManyRequests } from "@/lib/rate-limit";
 
 const UUID_RE =
@@ -9,7 +9,8 @@ const UUID_RE =
 /**
  * GET /api/users - people directory with structured filters.
  * Query: q, skillIds (csv), categories (csv), experience, commitment,
- *        collegeId, hackathonId, emergency=true, limit (1–100)
+ *        collegeId, hackathonId, emergency=true, limit (1–100), cursor
+ * The next keyset cursor is returned in the x-next-cursor response header.
  *
  * Public by design (discovery works before sign-in) but rate-limited and
  * hard-capped: an anonymous scraper asking for ?limit=1000000 used to get
@@ -23,6 +24,16 @@ export async function GET(req: NextRequest) {
     const p = req.nextUrl.searchParams;
     const csv = (key: string) =>
       p.get(key)?.split(",").map((s) => s.trim()).filter(Boolean) ?? undefined;
+    const skillIds = csv("skillIds");
+    const categories = csv("categories");
+    const maximumFilterCount = 1000;
+    if ((skillIds?.length ?? 0) > maximumFilterCount || (categories?.length ?? 0) > maximumFilterCount) {
+      return fail(`At most ${maximumFilterCount} values are allowed per list filter`, 400);
+    }
+
+    const rawCursor = p.get("cursor");
+    const cursor = rawCursor ? decodePeopleCursor(rawCursor) : undefined;
+    if (rawCursor && cursor === null) return fail("Invalid cursor", 400);
 
     /* Clamp limit: default 60, floor 1, ceiling 100. */
     const limitRaw = Number(p.get("limit") ?? 60);
@@ -37,17 +48,19 @@ export async function GET(req: NextRequest) {
       return v && UUID_RE.test(v) ? v : undefined;
     };
 
-    const list = await people({
+    const result = await peoplePage({
       q: p.get("q") ?? undefined,
-      skillIds: csv("skillIds"),
-      categories: csv("categories"),
+      skillIds,
+      categories,
       experienceLevel: p.get("experience") ?? undefined,
       commitment: p.get("commitment") ?? undefined,
       collegeId: uuidParam("collegeId"),
       hackathonId: uuidParam("hackathonId"),
       emergencyOnly: p.get("emergency") === "true",
       limit,
+      cursor: cursor ?? undefined,
     });
-    return ok(list);
+    const headers = result.nextCursor ? { "x-next-cursor": result.nextCursor } : undefined;
+    return ok(result.people, headers ? { headers } : undefined);
   });
 }

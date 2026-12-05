@@ -4,6 +4,9 @@ import { db } from "@/lib/db";
 import { schema } from "@/lib/db";
 import { ok, fail, isUuid, requireUser } from "@/lib/api";
 import { recordCancellationOnLeave } from "@/app/api/cancellations/route";
+import { getTeamDetail } from "@/lib/queries/teams";
+import { teamRepresentationText } from "@/lib/matching/taxonomy";
+import { invalidateEntityEmbeddingIfChanged } from "@/lib/matching/semantic-entities";
 
 /**
  * DELETE /api/teams/:id/members - leave team (self) or remove member (admin).
@@ -39,6 +42,7 @@ export async function DELETE(
   if (!isSelf && !me?.isAdmin) {
     return fail("Only admins can remove members", 403);
   }
+  const previousDetail = await getTeamDetail(id, user.id);
 
   /* Record cancellation history only for voluntary self-leave */
   await recordCancellationOnLeave(user.id, targetUserId, id, leaveTime);
@@ -75,6 +79,16 @@ export async function DELETE(
     .update(schema.users)
     .set({ recruitmentStatus: "looking", updatedAt: new Date() })
     .where(eq(schema.users.id, targetUserId));
+
+  const currentDetail = await getTeamDetail(id, user.id);
+  if (previousDetail && currentDetail) {
+    await invalidateEntityEmbeddingIfChanged(
+      "team",
+      id,
+      teamRepresentationText(previousDetail),
+      teamRepresentationText(currentDetail),
+    );
+  }
 
   if (!isSelf) {
     await db.insert(schema.notifications).values({

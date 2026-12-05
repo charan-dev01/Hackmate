@@ -22,7 +22,7 @@ import {
 import { api } from "@/hooks/use-api";
 import { cn } from "@/lib/utils";
 import { saveEntityEmbedding } from "@/lib/matching/needle-browser";
-import { prepareSemanticText } from "@/lib/matching/taxonomy";
+import { hackathonRepresentationText } from "@/lib/matching/taxonomy";
 
 const THEME_SUGGESTIONS = [
   "AI/ML",
@@ -104,17 +104,26 @@ export function HackathonForm({ initial }: { initial?: Partial<HackathonFormValu
       );
     },
     onSuccess: (h) => {
-      void saveEntityEmbedding(
-        "hackathon",
-        h.id,
-        prepareSemanticText({
-          kind: "hackathon",
-          text: [form.name, form.tagline, form.description].join(" "),
-          skills: themes,
-        }),
-      ).catch((error: unknown) => {
-        console.warn("[hackathon] Semantic embedding was not saved:", error);
+      const currentRepresentation = hackathonRepresentationText({
+        name: form.name,
+        tagline: form.tagline,
+        description: form.description,
+        themes,
       });
+      const previousRepresentation = initial?.name
+        ? hackathonRepresentationText({
+            name: initial.name,
+            tagline: initial.tagline,
+            description: initial.description,
+            themes: initial.themes ?? [],
+          })
+        : null;
+      if (!isEdit || currentRepresentation !== previousRepresentation) {
+        void saveEntityEmbedding("hackathon", h.id, currentRepresentation).catch((error: unknown) => {
+          console.warn("[hackathon] Semantic embedding was not saved:", error);
+          toast.error("Hackathon saved, but its semantic search representation could not be saved.");
+        });
+      }
       toast.success(isEdit ? "Hackathon updated" : "Hackathon posted!");
       router.push(`/hackathons/${h.slug}`);
       router.refresh();

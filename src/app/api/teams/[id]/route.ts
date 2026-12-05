@@ -5,6 +5,8 @@ import { schema } from "@/lib/db";
 import { getTeamDetail, getPeopleMatchesForTeam } from "@/lib/queries/teams";
 import { teamPatchSchema } from "@/lib/validations";
 import { ok, fail, withPublic, requireUser } from "@/lib/api";
+import { teamRepresentationText } from "@/lib/matching/taxonomy";
+import { invalidateEntityEmbeddingIfChanged } from "@/lib/matching/semantic-entities";
 
 /**
  * GET /api/teams/:id - full team detail with composition intelligence,
@@ -43,6 +45,7 @@ export async function PATCH(
   const detail = await getTeamDetail(id, user.id);
   if (!detail) return fail("Team not found", 404);
   if (!detail.viewer.isAdmin) return fail("Only team admins can update the team", 403);
+  const previousRepresentation = teamRepresentationText(detail);
 
   const body = await req.json().catch(() => ({}));
   const parsed = teamPatchSchema.safeParse(body);
@@ -100,5 +103,13 @@ export async function PATCH(
 
   await db.update(schema.teams).set(patch).where(eq(schema.teams.id, id));
   const updated = await getTeamDetail(id, user.id);
+  if (updated) {
+    await invalidateEntityEmbeddingIfChanged(
+      "team",
+      id,
+      previousRepresentation,
+      teamRepresentationText(updated),
+    );
+  }
   return ok(updated);
 }

@@ -11,9 +11,11 @@ import {
   validateEmbedding,
 } from "./semantic";
 import {
+  hackathonRepresentationText,
   normalizeSemanticSkills,
   prepareSemanticText,
   SEMANTIC_TAXONOMY,
+  teamRepresentationText,
 } from "./taxonomy";
 
 test("validates finite non-zero vectors and rejects invalid vectors", () => {
@@ -26,7 +28,12 @@ test("validates finite non-zero vectors and rejects invalid vectors", () => {
 test("computes cosine similarity only for compatible vectors", () => {
   assert.equal(cosineSimilarity([1, 0], [1, 0]), 1);
   assert.equal(cosineSimilarity([1, 0], [0, 1]), 0);
+  assert.equal(cosineSimilarity([1, 0], [-1, 0]), -1);
   assert.equal(cosineSimilarity([1], [1, 0]), null);
+  assert.equal(cosineSimilarity([], []), null);
+  assert.equal(cosineSimilarity([0, 0], [1, 0]), null);
+  assert.equal(cosineSimilarity([Number.NaN, 1], [1, 1]), null);
+  assert.equal(cosineSimilarity([Number.POSITIVE_INFINITY, 1], [1, 1]), null);
 });
 
 test("invalidates embeddings when source text or configuration changes", () => {
@@ -62,4 +69,41 @@ test("uses a stable preparation version for profile and role inputs", () => {
   const role = prepareSemanticText({ kind: "role", skills: ["kubernetes"], roles: ["cloud-devops"] });
   assert.notEqual(profile, role);
   assert.match(profile, new RegExp(SEMANTIC_TEXT_PREPARATION_VERSION));
+});
+
+test("team and hackathon representations only depend on semantic search inputs", () => {
+  const teamText = teamRepresentationText({
+    name: "Team A",
+    ideaTitle: "Campus helper",
+    ideaDomain: "Education",
+    missingSkills: ["React", "Python"],
+    openRoles: ["frontend"],
+  });
+  assert.equal(teamText, teamRepresentationText({
+    name: "Team A",
+    ideaTitle: "Campus helper",
+    ideaDomain: "Education",
+    missingSkills: ["Python", "React"],
+    openRoles: ["frontend"],
+  }));
+  assert.notEqual(teamText, teamRepresentationText({
+    name: "Team B",
+    ideaTitle: "Campus helper",
+    ideaDomain: "Education",
+    missingSkills: ["React", "Python"],
+    openRoles: ["frontend"],
+  }));
+
+  const eventText = hackathonRepresentationText({
+    name: "Build Day",
+    tagline: "Make something",
+    description: "A campus event",
+    themes: ["AI/ML", "Education"],
+  });
+  assert.notEqual(eventText, hackathonRepresentationText({
+    name: "Build Day",
+    tagline: "Make something",
+    description: "A campus event",
+    themes: ["AI/ML", "HealthTech"],
+  }));
 });

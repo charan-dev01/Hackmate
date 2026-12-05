@@ -6,6 +6,8 @@ import { getTeamDetail } from "@/lib/queries/teams";
 import { joinRequestSchema } from "@/lib/validations";
 import { sendEmail, emailTemplates } from "@/lib/email";
 import { ok, fail, requireUser } from "@/lib/api";
+import { teamRepresentationText } from "@/lib/matching/taxonomy";
+import { invalidateEntityEmbeddingIfChanged } from "@/lib/matching/semantic-entities";
 
 /** GET /api/teams/:id/requests - pending requests (admin only). */
 export async function GET(
@@ -257,6 +259,16 @@ export async function PATCH(
     .update(schema.users)
     .set({ recruitmentStatus: "team_full", updatedAt: new Date() })
     .where(eq(schema.users.id, request.userId));
+
+  const updatedDetail = await getTeamDetail(id, user.id);
+  if (updatedDetail) {
+    await invalidateEntityEmbeddingIfChanged(
+      "team",
+      id,
+      teamRepresentationText(detail),
+      teamRepresentationText(updatedDetail),
+    );
+  }
 
   await db.insert(schema.notifications).values({
     userId: request.userId,

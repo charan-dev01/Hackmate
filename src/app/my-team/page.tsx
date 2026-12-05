@@ -55,6 +55,8 @@ import { InviteDialog } from "@/components/team/invite-dialog";
 import { ResultDialog } from "@/components/team/result-dialog";
 import { AttachEventDialog } from "@/components/team/attach-event-dialog";
 import { api, useMyTeam, useCurrentUser, useNotifications, type TeamDetailDTO, type NotificationsData, type PersonRecommendation } from "@/hooks/use-api";
+import { saveEntityEmbedding } from "@/lib/matching/needle-browser";
+import { teamRepresentationText } from "@/lib/matching/taxonomy";
 
 export default function MyTeamPage() {
   const { isAuthenticated } = useCurrentUser();
@@ -142,10 +144,26 @@ function TeamWorkspace({
     queryFn: () => api<PersonRecommendation[]>(`/api/matches?type=people&teamId=${team.id}`),
     enabled: isAdmin && team.status === "recruiting",
   });
+  const embeddingStatus = useQuery({
+    queryKey: ["team-embedding", team.id],
+    queryFn: () => api<{ current: boolean }>(
+      `/api/search/embeddings?entityType=team&entityId=${team.id}`,
+    ),
+    enabled: isAdmin,
+  });
+  const refreshEmbedding = useMutation({
+    mutationFn: () => saveEntityEmbedding("team", team.id, teamRepresentationText(team)),
+    onSuccess: () => {
+      toast.success("Team search representation refreshed");
+      qc.invalidateQueries({ queryKey: ["team-embedding", team.id] });
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["me"] });
     qc.invalidateQueries({ queryKey: ["notifications"] });
+    qc.invalidateQueries({ queryKey: ["team-embedding", team.id] });
   };
 
   const respond = useMutation({
@@ -241,6 +259,15 @@ function TeamWorkspace({
         </div>
 
         <div className="flex flex-wrap gap-2">
+          {isAdmin && (embeddingStatus.isError || embeddingStatus.data?.current === false) && (
+            <Button
+              variant="outline"
+              onClick={() => refreshEmbedding.mutate()}
+              disabled={refreshEmbedding.isPending}
+            >
+              {refreshEmbedding.isPending ? "Refreshing search representation..." : "Refresh search representation"}
+            </Button>
+          )}
           {isAdmin && !team.hackathonId && (
             <AttachEventDialog teamId={team.id} triggerClassName="border-violet-500/40 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10" />
           )}

@@ -4,6 +4,7 @@ import {
   SEMANTIC_TAXONOMY_VERSION,
   SEMANTIC_TEXT_PREPARATION_VERSION,
 } from "./taxonomy";
+import { calculateCosineSimilarity } from "./cosine";
 
 export const SEMANTIC_MODEL_VERSION = "needle3";
 export { SEMANTIC_TEXT_PREPARATION_VERSION };
@@ -66,16 +67,7 @@ export function hasUsableStoredEmbedding(
 
 export function cosineSimilarity(left: number[], right: number[]): number | null {
   if (!validateEmbedding(left) || !validateEmbedding(right) || left.length !== right.length) return null;
-  let dot = 0;
-  let leftNorm = 0;
-  let rightNorm = 0;
-  for (let i = 0; i < left.length; i += 1) {
-    dot += left[i] * right[i];
-    leftNorm += left[i] ** 2;
-    rightNorm += right[i] ** 2;
-  }
-  if (leftNorm === 0 || rightNorm === 0) return null;
-  return dot / (Math.sqrt(leftNorm) * Math.sqrt(rightNorm));
+  return calculateCosineSimilarity(left, right);
 }
 
 export function profileEmbeddingText(input: {

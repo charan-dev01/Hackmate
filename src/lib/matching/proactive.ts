@@ -8,7 +8,6 @@ import { createHash } from "node:crypto";
 const DIGEST_THRESHOLD = 5;
 const DIGEST_INTERVAL_MS = 72 * 60 * 60 * 1000;
 const DIGEST_CLAIM_TIMEOUT_MS = 15 * 60 * 1000;
-const MATCH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const MONTHLY_EMAIL_QUOTA = Number(process.env.MATCH_EMAIL_MONTHLY_QUOTA ?? 3000);
 const INVITE_EXPIRY_MS = Number(process.env.INVITE_EXPIRY_DAYS ?? 7) * 24 * 60 * 60 * 1000;
 const MATCH_WRITE_BATCH_SIZE = 250;
@@ -72,6 +71,23 @@ export async function persistMatchBatches(
 
 export function matchingIdentityKey(userId: string, teamId: string, roleId: string): string {
   return `${userId}:${teamId}:${roleId}`;
+}
+
+export function getStaleMatchIds(
+  activeMatches: Array<{ id: string; userId: string; teamId: string; roleId: string }>,
+  staged: StagedMatches,
+): string[] {
+  const currentByUser = new Map(
+    [...staged].map(([userId, matches]) => [
+      userId,
+      new Set(matches.map((match) => matchingIdentityKey(userId, match.teamId, match.roleId))),
+    ]),
+  );
+  return activeMatches
+    .filter((match) => !currentByUser.get(match.userId)?.has(
+      matchingIdentityKey(match.userId, match.teamId, match.roleId),
+    ))
+    .map((match) => match.id);
 }
 
 export function calculateMatchScore(
@@ -680,10 +696,33 @@ async function executeProactiveMatching(): Promise<{ created: number; digestsSen
   }
 
   created = await db.transaction(async (tx) => {
-    await tx.update(schema.userMatches).set({ active: false }).where(or(
+    await tx.update(schema.userMatches).set({ active: false }).where(and(
       eq(schema.userMatches.active, true),
-      lt(schema.userMatches.createdAt, new Date(now.getTime() - MATCH_RETENTION_MS)),
+      sql`not exists (
+        select 1 from ${schema.users} u
+        where u.id = ${schema.userMatches.userId}
+          and u.open_to_opportunities = true
+      )`,
     ));
+
+    const evaluatedUserIds = [...staged.keys()];
+    for (const userIdBatch of chunkItems(evaluatedUserIds, MATCH_WRITE_BATCH_SIZE)) {
+      const activeMatches = await tx.select({
+        id: schema.userMatches.id,
+        userId: schema.userMatches.userId,
+        teamId: schema.userMatches.teamId,
+        roleId: schema.userMatches.roleId,
+      }).from(schema.userMatches).where(and(
+        eq(schema.userMatches.active, true),
+        inArray(schema.userMatches.userId, userIdBatch),
+      ));
+      const staleIds = getStaleMatchIds(activeMatches, staged);
+      for (const staleIdBatch of chunkItems(staleIds, MATCH_WRITE_BATCH_SIZE)) {
+        await tx.update(schema.userMatches)
+          .set({ active: false })
+          .where(inArray(schema.userMatches.id, staleIdBatch));
+      }
+    }
 
     return persistMatchBatches(staged, {
       updateExisting: async (batch) => {

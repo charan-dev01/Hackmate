@@ -7,6 +7,8 @@ import { people } from "@/lib/queries/people";
 import { listTeams } from "@/lib/queries/teams";
 import { hackathonSchema } from "@/lib/validations";
 import { ok, fail, withPublic, withAdmin, requireUser } from "@/lib/api";
+import { hackathonRepresentationText } from "@/lib/matching/taxonomy";
+import { invalidateEntityEmbeddingIfChanged } from "@/lib/matching/semantic-entities";
 
 /**
  * GET /api/hackathons/:idOrSlug - the Hackathon Hub payload:
@@ -130,6 +132,13 @@ export async function PUT(
     if (!parsed.success)
       return fail(parsed.error.issues[0]?.message ?? "Invalid data");
     const data = parsed.data;
+    const previousRepresentation = hackathonRepresentationText(hackathon);
+    const currentRepresentation = hackathonRepresentationText({
+      name: data.name,
+      tagline: data.tagline || null,
+      description: data.description || null,
+      themes: data.themes,
+    });
 
     const [updated] = await db
       .update(schema.hackathons)
@@ -154,6 +163,12 @@ export async function PUT(
       .where(eq(schema.hackathons.id, hackathon.id))
       .returning({ id: schema.hackathons.id, slug: schema.hackathons.slug });
 
+    await invalidateEntityEmbeddingIfChanged(
+      "hackathon",
+      hackathon.id,
+      previousRepresentation,
+      currentRepresentation,
+    );
     return ok({ id: updated.id, slug: updated.slug });
   });
 }

@@ -115,6 +115,22 @@ test("matching identity lookup distinguishes user, team, and role", async () => 
   assert.equal(lookup.get(matchingIdentityKey("user-b", "team-a", "role-a")), undefined);
 });
 
+test("targeted deactivation preserves still-eligible identities and deactivates stale matches", async () => {
+  const { getStaleMatchIds } = await import("./proactive");
+  const activeMatches = [
+    { id: "still-active", userId: "user-a", teamId: "team-a", roleId: "role-a" },
+    { id: "stale-role", userId: "user-a", teamId: "team-a", roleId: "role-b" },
+    { id: "stale-team", userId: "user-a", teamId: "team-b", roleId: "role-a" },
+    { id: "other-user", userId: "user-b", teamId: "team-a", roleId: "role-a" },
+  ];
+  const staged = new Map([
+    ["user-a", [{ teamId: "team-a", roleId: "role-a", score: 90, reasons: [] }]],
+    ["user-b", []],
+  ]);
+
+  assert.deepEqual(getStaleMatchIds(activeMatches, staged), ["stale-role", "stale-team", "other-user"]);
+});
+
 test("match persistence batches multiple candidates and roles and preserves score values", async () => {
   const { calculateMatchScore, matchingIdentityKey, persistMatchBatches } = await import("./proactive");
   const { score: lexicalScore, reasons: lexicalReasons } = calculateMatchScore(80, ["Role overlap"], null);
